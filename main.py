@@ -339,11 +339,44 @@ async def rename(ctx: commands.Context, *, new_name: str):
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.id == OWNER_ID and isinstance(message.channel, discord.DMChannel):
-        ctx = await bot.get_context(message)
-        if ctx.valid:
-            await bot.invoke(ctx)
+    # Читаем только твои сообщения в личке
+    if message.author.id != OWNER_ID or not isinstance(message.channel, discord.DMChannel):
+        return
+
+    text = message.content.strip()
+    if not text.startswith("/"):
+        return
+
+    parts = text.split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    ctx = await bot.get_context(message)
+
+    if cmd == "/help":
+        await help(ctx)
+    elif cmd == "/start":
+        await start(ctx)
+    elif cmd == "/stop":
+        await stop(ctx)
+    elif cmd == "/showtime":
+        await showtime(ctx)
+    elif cmd == "/limitm" and arg.isdigit():
+        await limitm(ctx, int(arg))
+    elif cmd == "/kick" and arg:
+        await kick(ctx, target=arg)
+    elif cmd == "/mute" and arg:
+        await mute(ctx, target=arg)
+    elif cmd == "/gluxo" and arg:
+        await gluxo(ctx, target=arg)
+    elif cmd == "/lock":
+        await lock(ctx)
+    elif cmd == "/invite" and arg:
+        await invite(ctx, target=arg)
+    elif cmd == "/rename" and arg:
+        await rename(ctx, new_name=arg)
 
 
 bot.run(USER_TOKEN)
+
 
