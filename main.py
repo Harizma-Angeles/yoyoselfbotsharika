@@ -1,21 +1,24 @@
 import asyncio
+import os
+import sys
 import time
+
 import discord
 from discord.ext import commands
 
 # --- НАСТРОЙКИ ---
-USER_TOKEN = (
-    "MTU3ODM3OTg2Nzg1NzIyMzg1MQ."
-    "GEJcKD."
-    "kyMNwrb5hncDncEIKIbq9sxRBkLwGnjZciPM64"
-)
-OWNER_ID = 1567886661659000950          # Твой основной аккаунт
-LOBBY_CHANNEL_ID = 1301997599917871205  # Канал создания приватки
+# Токен берётся из переменной окружения DISCORD_TOKEN (в коде его НЕТ).
+USER_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
+OWNER_ID = int(os.environ.get("OWNER_ID", "1567886661659000950"))                 # Твой основной аккаунт
+LOBBY_CHANNEL_ID = int(os.environ.get("LOBBY_CHANNEL_ID", "1301997599917871205"))  # Канал создания приватки
+PREFIXES = ("/", "!")  # команды в ЛС работают и с "/", и с "!"
 
 bot = commands.Bot(command_prefix="!", self_bot=True, help_command=None)
 
 is_running = True
 session_start = None
+voice_task = None
+connect_lock = asyncio.Lock()
 
 
 def format_duration(seconds: int) -> str:
@@ -39,7 +42,7 @@ async def notify_owner(text: str):
         print(f"[Ошибка отправки в ЛС] {e}")
 
 
-def find_target_member(guild: discord.Guild, query: str) -> discord.Member | None:
+def find_target_member(guild: discord.Guild, query: str):
     """Ищет игрока на сервере по ID, пингу или нику."""
     clean_id = query.strip("<@!>")
     if clean_id.isdigit():
@@ -57,7 +60,7 @@ def find_target_member(guild: discord.Guild, query: str) -> discord.Member | Non
     return None
 
 
-def get_active_voice_channel() -> discord.VoiceChannel | None:
+def get_active_voice_channel():
     lobby = bot.get_channel(LOBBY_CHANNEL_ID)
     if not lobby:
         return None
@@ -68,40 +71,43 @@ def get_active_voice_channel() -> discord.VoiceChannel | None:
 
 
 async def connect_to_lobby():
+    """Заходит в лобби. Lock не даёт двум местам кода зайти одновременно."""
     global session_start
-    lobby = bot.get_channel(LOBBY_CHANNEL_ID)
-    if not lobby:
-        print(f"[Ошибка] Лобби {LOBBY_CHANNEL_ID} не найдено.")
-        return
+    async with connect_lock:
+        lobby = bot.get_channel(LOBBY_CHANNEL_ID)
+        if not lobby:
+            print(f"[Ошибка] Лобби {LOBBY_CHANNEL_ID} не найдено (аккаунт не на сервере или нет доступа).")
+            return
 
-    vc = lobby.guild.voice_client
-    try:
-        if vc:
-            await vc.disconnect(force=True)
-        await lobby.connect(self_deaf=True, self_mute=True)
-        if session_start is None:
-            session_start = time.time()
-        print(f"[ЛОББИ] Зашел в {lobby.name}, жду перекидывания в приватку...")
-    except Exception as e:
-        print(f"[Ошибка входа в лобби] {e}")
+        vc = lobby.guild.voice_client
+        try:
+            if vc and vc.is_connected():
+                return  # уже в войсе (лобби или приватка) — ничего не трогаем
+            if vc:
+                await vc.disconnect(force=True)  # «мёртвое» подключение
+            await lobby.connect(self_deaf=True, self_mute=True)
+            if session_start is None:
+                session_start = time.time()
+            print(f"[ЛОББИ] Зашел в {lobby.name}, жду перекидывания в приватку...")
+        except Exception as e:
+            print(f"[Ошибка входа в лобби] {e}")
 
 
 async def hold_voice_loop():
     await bot.wait_until_ready()
     while not bot.is_closed():
-        if not is_running:
-            await asyncio.sleep(3)
-            continue
-
-        lobby = bot.get_channel(LOBBY_CHANNEL_ID)
-        if lobby:
-            vc = lobby.guild.voice_client
-            if not vc or not vc.is_connected():
-                await connect_to_lobby()
-            else:
-                if not vc.self_deaf or not vc.self_mute:
-                    await vc.guild.change_voice_state(channel=vc.channel, self_mute=True, self_deaf=True)
-
+        try:
+            if is_running:
+                lobby = bot.get_channel(LOBBY_CHANNEL_ID)
+                if lobby:
+                    vc = lobby.guild.voice_client
+                    if not vc or not vc.is_connected():
+                        await connect_to_lobby()
+                    elif not (getattr(vc, "self_deaf", True) and getattr(vc, "self_mute", True)):
+                        await vc.guild.change_voice_state(channel=vc.channel, self_mute=True, self_deaf=True)
+        except Exception as e:
+            # раньше такая ошибка молча убивала цикл навсегда
+            print(f"[Ошибка в hold_voice_loop] {e}")
         await asyncio.sleep(5)
 
 
@@ -137,13 +143,25 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 
 @bot.event
 async def on_ready():
+    global voice_task
     print(f"Селф-бот запущен: {bot.user}")
     print(f"Владелец (управление в ЛС): {OWNER_ID}\n")
-    await notify_owner("🟢 **Бот запущен на сервере!** Напиши `/help` для списка команд.")
-    bot.loop.create_task(hold_voice_loop())
+    await notify_owner("🟢 **Бот запущен на сервере!** Напиши `/help` (или `!help`) для списка команд.")
+    # on_ready может вызываться повторно при реконнекте — цикл запускаем один раз
+    if voice_task is None or voice_task.done():
+        voice_task = asyncio.create_task(hold_voice_loop())
 
 
-# --- ПРЯМОЙ ОБРАБОТЧИК КОМАНД В ЛС (РАБОТАЕТ ВСЕГДА) ---
+async def get_room_member(message: discord.Message, vc_channel: discord.VoiceChannel, arg: str):
+    """Находит участника именно в твоей комнате; если нет — пишет ответ и возвращает None."""
+    member = find_target_member(vc_channel.guild, arg) if arg else None
+    if not member or not member.voice or not member.voice.channel or member.voice.channel.id != vc_channel.id:
+        await message.channel.send(f"⚠️ Игрок `{arg}` не найден в твоем голосовом канале.")
+        return None
+    return member
+
+
+# --- ОБРАБОТЧИК КОМАНД В ЛС ---
 @bot.event
 async def on_message(message: discord.Message):
     global is_running, session_start
@@ -155,16 +173,26 @@ async def on_message(message: discord.Message):
         return
 
     text = message.content.strip()
-    if not text.startswith("/"):
+    if not text or text[0] not in PREFIXES:
         return
 
     parts = text.split(maxsplit=1)
-    cmd = parts[0].lower()
+    cmd = parts[0][1:].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
 
-    # 1. /help
-    if cmd == "/help":
-        help_text = (
+    try:
+        await handle_command(message, cmd, arg)
+    except Exception as e:
+        print(f"[Ошибка команды {cmd}] {e}")
+        await message.channel.send(f"❌ Ошибка команды `{cmd}`: `{e}`")
+
+
+async def handle_command(message: discord.Message, cmd: str, arg: str):
+    global is_running, session_start
+
+    # 1. help
+    if cmd == "help":
+        await message.channel.send(
             "**🎛 Пульт управления приваткой:**\n"
             "`/start` — зайти в лобби, создать приватку (1/1) и начать фарм\n"
             "`/stop` — выйти из войса и поставить фарм на паузу\n"
@@ -176,12 +204,13 @@ async def on_message(message: discord.Message):
             "**🔥 Дополнительные команды:**\n"
             "`/lock` — закрыть комнату на замок (лимит 1/1 + запрет входа)\n"
             "`/invite <ник/ID>` — расширить лимит на +1 и выдать человеку доступ\n"
-            "`/rename <текст>` — переименовать приватную комнату"
+            "`/rename <текст>` — переименовать приватную комнату\n\n"
+            "Можно писать и с `!` вместо `/`."
         )
-        await message.channel.send(help_text)
+        return
 
-    # 2. /start
-    elif cmd == "/start":
+    # 2. start
+    if cmd == "start":
         if is_running and get_active_voice_channel():
             await message.channel.send("ℹ️ Бот уже сидит в голосовом канале.")
             return
@@ -189,9 +218,10 @@ async def on_message(message: discord.Message):
         session_start = time.time()
         await message.channel.send("▶️ Запускаю фарм! Захожу в канал создания приватки...")
         await connect_to_lobby()
+        return
 
-    # 3. /stop
-    elif cmd == "/stop":
+    # 3. stop
+    if cmd == "stop":
         is_running = False
         elapsed = int(time.time() - session_start) if session_start else 0
         session_start = None
@@ -201,27 +231,33 @@ async def on_message(message: discord.Message):
             await lobby.guild.voice_client.disconnect(force=True)
 
         await message.channel.send(f"⏹ Фарм остановлен, вышел из войса.\nИтого за сессию: **{format_duration(elapsed)}**")
+        return
 
-    # 4. /showtime
-    elif cmd == "/showtime":
+    # 4. showtime
+    if cmd == "showtime":
         vc_channel = get_active_voice_channel()
         if not vc_channel or not session_start:
             await message.channel.send("🔴 Сейчас аккаунт не находится в голосовом канале.")
             return
-
         elapsed = int(time.time() - session_start)
         await message.channel.send(
             f"⏱ **Статистика онлайна:**\n"
             f"Канал: **{vc_channel.name}** (`{len(vc_channel.members)}/{vc_channel.user_limit or '∞'}`)\n"
             f"Время в войсе: **{format_duration(elapsed)}**"
         )
+        return
 
-    # 5. /limitm
-    elif cmd == "/limitm":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
+    # Все остальные команды требуют, чтобы бот был в войсе
+    if cmd not in ("limitm", "kick", "mute", "gluxo", "lock", "invite", "rename"):
+        return
+
+    vc_channel = get_active_voice_channel()
+    if not vc_channel:
+        await message.channel.send("🔴 Бот сейчас не в войсе.")
+        return
+
+    # 5. limitm
+    if cmd == "limitm":
         if not arg.isdigit() or not (0 <= int(arg) <= 99):
             await message.channel.send("⚠️ Укажи число от `0` до `99` (например `/limitm 2`).")
             return
@@ -231,15 +267,10 @@ async def on_message(message: discord.Message):
         except Exception as e:
             await message.channel.send(f"❌ Не удалось изменить лимит: `{e}`")
 
-    # 6. /kick
-    elif cmd == "/kick":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
-        member = find_target_member(vc_channel.guild, arg)
-        if not member or not member.voice or member.voice.channel.id != vc_channel.id:
-            await message.channel.send(f"⚠️ Игрок `{arg}` не найден в твоем голосовом канале.")
+    # 6. kick
+    elif cmd == "kick":
+        member = await get_room_member(message, vc_channel, arg)
+        if not member:
             return
         try:
             await member.move_to(None)
@@ -247,15 +278,10 @@ async def on_message(message: discord.Message):
         except Exception as e:
             await message.channel.send(f"❌ Не удалось кикнуть: `{e}`")
 
-    # 7. /mute
-    elif cmd == "/mute":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
-        member = find_target_member(vc_channel.guild, arg)
-        if not member or not member.voice or member.voice.channel.id != vc_channel.id:
-            await message.channel.send(f"⚠️ Игрок `{arg}` не найден в твоем голосовом канале.")
+    # 7. mute
+    elif cmd == "mute":
+        member = await get_room_member(message, vc_channel, arg)
+        if not member:
             return
         try:
             new_state = not member.voice.mute
@@ -265,33 +291,10 @@ async def on_message(message: discord.Message):
         except Exception as e:
             await message.channel.send(f"❌ Не удалось изменить мут: `{e}`")
 
-    # 8. /gluxo
-    elif cmd == "/gluxo":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
-        member = find_target_member(vc_channel.guild, arg)
-        if not member or not member.voice or member.voice.channel.id != vc_channel.id:
-            await message.channel.send(f"⚠️ Игрок `{arg}` не найден в твоем голосовом канале.")
-            return
-        try:
-            new_state = not member.voice.mute
-            await member.edit(mute=new_state)
-            status = "замучен (микрофон выкл)" if new_state else "размучен (микрофон вкл)"
-            await message.channel.send(f"🎙 Игрок **{member.display_name}** {status}.")
-        except Exception as e:
-            await message.channel.send(f"❌ Не удалось изменить мут: `{e}`")
-
-    # 8. /gluxo
-    elif cmd == "/gluxo":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
-        member = find_target_member(vc_channel.guild, arg)
-        if not member or not member.voice or member.voice.channel.id != vc_channel.id:
-            await message.channel.send(f"⚠️ Игрок `{arg}` не найден в твоем голосовом канале.")
+    # 8. gluxo (наушники)
+    elif cmd == "gluxo":
+        member = await get_room_member(message, vc_channel, arg)
+        if not member:
             return
         try:
             new_state = not member.voice.deaf
@@ -301,12 +304,8 @@ async def on_message(message: discord.Message):
         except Exception as e:
             await message.channel.send(f"❌ Не удалось изменить состояние наушников: `{e}`")
 
-    # 9. /lock
-    elif cmd == "/lock":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
+    # 9. lock
+    elif cmd == "lock":
         try:
             await vc_channel.set_permissions(vc_channel.guild.default_role, connect=False)
             await vc_channel.edit(user_limit=1)
@@ -314,13 +313,9 @@ async def on_message(message: discord.Message):
         except Exception as e:
             await message.channel.send(f"❌ Ошибка при закрытии комнаты: `{e}`")
 
-    # 10. /invite
-    elif cmd == "/invite":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
-        member = find_target_member(vc_channel.guild, arg)
+    # 10. invite
+    elif cmd == "invite":
+        member = find_target_member(vc_channel.guild, arg) if arg else None
         if not member:
             await message.channel.send(f"⚠️ Участник `{arg}` не найден на сервере.")
             return
@@ -332,12 +327,8 @@ async def on_message(message: discord.Message):
         except Exception as e:
             await message.channel.send(f"❌ Не удалось выдать доступ: `{e}`")
 
-    # 11. /rename
-    elif cmd == "/rename":
-        vc_channel = get_active_voice_channel()
-        if not vc_channel:
-            await message.channel.send("🔴 Бот сейчас не в войсе.")
-            return
+    # 11. rename
+    elif cmd == "rename":
         if not arg:
             await message.channel.send("⚠️ Укажи новое название (например `/rename АФК фарм`).")
             return
@@ -348,4 +339,7 @@ async def on_message(message: discord.Message):
             await message.channel.send(f"❌ Не удалось переименовать комнату: `{e}`")
 
 
-bot.run(USER_TOKEN)
+if __name__ == "__main__":
+    if not USER_TOKEN:
+        sys.exit("Нет токена! Задай переменную окружения DISCORD_TOKEN (в настройках хостинга).")
+    bot.run(USER_TOKEN)
