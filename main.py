@@ -337,5 +337,13 @@ async def rename(ctx: commands.Context, *, new_name: str):
     except Exception as e:
         await ctx.send(f"❌ Не удалось переименовать комнату: `{e}`")
 
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.id == OWNER_ID and isinstance(message.channel, discord.DMChannel):
+        ctx = await bot.get_context(message)
+        if ctx.valid:
+            await bot.invoke(ctx)
+
 
 bot.run(USER_TOKEN)
+
